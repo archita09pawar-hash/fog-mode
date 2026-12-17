@@ -174,3 +174,73 @@ def test_result_can_be_converted_to_api_dictionary():
     assert response["arrivalSource"] == "SIMULATED"
     assert response["dataFreshness"] == "FRESH"
     assert "explanation" in response
+
+
+def test_exact_zero_best_case_buffer_is_likely_missed():
+    result = make_assessment(
+        datetime(2026, 12, 17, 17, 25, tzinfo=UTC),
+        uncertainty_minutes=5,
+    )
+
+    assert result.best_case_buffer_minutes == 0
+    assert result.risk == "LIKELY_MISSED"
+
+
+
+@pytest.mark.parametrize(
+    ("worst_buffer", "expected_risk"),
+    [
+        (0, "CRITICAL"),
+        (4.99, "CRITICAL"),
+        (5, "AT_RISK"),
+        (19.99, "AT_RISK"),
+        (20, "SAFE"),
+    ],
+)
+def test_exact_risk_classification_boundaries(
+    worst_buffer,
+    expected_risk,
+):
+    departure = (
+        datetime(2026, 12, 17, 17, 30, tzinfo=UTC)
+        + timedelta(minutes=worst_buffer)
+    )
+
+    result = make_assessment(
+        departure,
+        transfer_minutes=15,
+        uncertainty_minutes=5,
+    )
+
+    assert result.worst_case_buffer_minutes == worst_buffer
+    assert result.risk == expected_risk
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        -1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+    ],
+)
+def test_invalid_uncertainty_is_rejected(invalid_value):
+    with pytest.raises(ValueError):
+        make_assessment(
+            datetime(2026, 12, 17, 18, 10, tzinfo=UTC),
+            uncertainty_minutes=invalid_value,
+        )
+
+
+def test_stale_data_does_not_change_risk_classification():
+    result = make_assessment(
+        datetime(2026, 12, 17, 18, 10, tzinfo=UTC),
+        last_updated_at=NOW - timedelta(minutes=30),
+    )
+
+    assert result.risk == "SAFE"
+    assert result.data_freshness == "STALE"
+    assert "stale" in result.explanation.lower()
+
