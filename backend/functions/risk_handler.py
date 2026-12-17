@@ -2,10 +2,12 @@
 """Fog Mode - Lambda handler for connection risk assessment."""
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from backend.shared.risk_engine import assess_connection
 
+logger = logging.getLogger(__name__)
 
 MAX_BODY_SIZE_BYTES = 16 * 1024
 
@@ -138,7 +140,19 @@ def lambda_handler(event, context):
     except ValueError as error:
         return _response(400, {"error": str(error)})
 
-    except Exception:
+    except Exception as error:
+        # Log only safe diagnostic metadata.
+        # Never log exception messages, request bodies, or journey details.
+        logger.error(
+            json.dumps(
+                {
+                    "event": "risk_assessment_failed",
+                    "error_type": type(error).__name__,
+                },
+                separators=(",", ":"),
+            )
+        )
+
         # Do not expose internal exception details to API clients.
         return _response(
             500,

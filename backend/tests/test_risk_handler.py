@@ -1,8 +1,11 @@
 
 import json
+import logging
 
+import pytest
+
+from backend.functions import risk_handler
 from backend.functions.risk_handler import lambda_handler
-
 
 VALID_BODY = {
     "scheduledArrival": "2026-12-17T17:00:00+05:30",
@@ -145,3 +148,94 @@ def test_oversized_request_body_is_rejected():
     response = lambda_handler({"body": oversized_body}, None)
 
     assert response["statusCode"] == 400
+
+
+def make_http_api_v2_event(body):
+    """Build a representative API Gateway HTTP API payload v2 event."""
+
+    route_key = "POST /__contract-test/trips/{tripId}/risk"
+    request_path = "/__contract-test/trips/trip-123/risk"
+
+    return {
+        "version": "2.0",
+        "routeKey": route_key,
+        "rawPath": request_path,
+        "rawQueryString": "",
+        "headers": {
+            "content-type": "application/json",
+            "user-agent": "fog-mode-pytest",
+        },
+        "requestContext": {
+            "routeKey": route_key,
+            "requestId": "test-request-id",
+            "stage": "$default",
+            "http": {
+                "method": "POST",
+                "path": request_path,
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": "fog-mode-pytest",
+            },
+        },
+        "pathParameters": {
+            "tripId": "trip-123",
+        },
+        "body": json.dumps(body),
+        "isBase64Encoded": False,
+    }
+
+
+def test_http_api_v2_event_returns_200():
+    event = make_http_api_v2_event(VALID_BODY)
+
+    response = lambda_handler(event, None)
+
+    assert response["statusCode"] == 200
+    assert response["headers"]["Content-Type"] == "application/json"
+
+    payload = json.loads(response["body"])
+
+    assert payload["risk"] == "SAFE"
+    assert payload["arrivalSource"] == "MANUAL"
+    assert payload["dataFreshness"] == "STALE"
+
+
+def test_unexpected_exception_returns_generic_500(
+    monkeypatch,
+    caplog,
+):
+    def simulate_internal_failure(**kwargs):
+        raise RuntimeError("SECRET_INTERNAL_DETAIL")
+
+    monkeypatch.setattr(
+        risk_handler,
+        "assess_connection",
+        simulate_internal_failure,
+    )
+
+    with caplog.at_level(
+        logging.ERROR,
+        logger=risk_handler.__name__,
+    ):
+        response = lambda_handler(make_event(VALID_BODY), None)
+
+    assert response["statusCode"] == 500
+
+    payload = json.loads(response["body"])
+
+    assert payload == {
+        "error": "An unexpected server error occurred."
+    }
+
+    assert "SECRET_INTERNAL_DETAIL" not in response["body"]
+
+    assert len(caplog.records) == 1
+
+    log_payload = json.loads(caplog.records[0].message)
+
+    assert log_payload == {
+        "event": "risk_assessment_failed",
+        "error_type": "RuntimeError",
+    }
+
+    assert "SECRET_INTERNAL_DETAIL" not in caplog.text
