@@ -76,13 +76,19 @@ def _validate_minutes(value: float, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a number.")
 
-    if not math.isfinite(value) or value < 0:
+    try:
+        numeric_value = float(value)
+    except OverflowError:
+        raise ValueError(
+            f"{field_name} must be a finite, non-negative number."
+        ) from None
+
+    if not math.isfinite(numeric_value) or numeric_value < 0:
         raise ValueError(
             f"{field_name} must be a finite, non-negative number."
         )
 
-    return float(value)
-
+    return numeric_value
 
 def _calculate_freshness(age_minutes: float) -> str:
     """Classify how recently the arrival information was updated."""

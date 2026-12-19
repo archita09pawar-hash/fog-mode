@@ -34,3 +34,5 @@ Thumbs.db
 # Temporary files
 tmp/
 temp/
+/aws-cost-report.json
+/infrastructure/*.bak

@@ -1,0 +1,597 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Fog Mode serverless application with React hosting, HTTP API,
+  DynamoDB Streams, EventBridge risk evaluation and SNS notifications.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address for SNS risk-alert subscription.
+
+Conditions:
+  HasNotificationEmail: !Not
+    - !Equals
+      - !Ref NotificationEmail
+      - ""
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures:
+      - x86_64
+    MemorySize: 256
+    Timeout: 30
+
+Resources:
+
+  # ------------------------------------------------------------------
+  # Persistent trip and notification state
+  # ------------------------------------------------------------------
+
+  TripsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+
+  # ------------------------------------------------------------------
+  # EventBridge and SNS
+  # ------------------------------------------------------------------
+
+  FogModeEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "${AWS::StackName}-events"
+
+  RiskAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Fog Mode Connection Risk Alerts
+
+  RiskAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      Protocol: email
+      TopicArn: !Ref RiskAlertTopic
+      Endpoint: !Ref NotificationEmail
+
+  # ------------------------------------------------------------------
+  # Failure queues
+  # ------------------------------------------------------------------
+
+  StreamFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  EventBridgeDeliveryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  RiskEvaluationFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # ------------------------------------------------------------------
+  # HTTP API
+  # ------------------------------------------------------------------
+
+  FogModeHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: "$default"
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../.aws-sam/fog-mode-package/
+      Handler: backend.functions.lambda_handler.lambda_handler
+      Environment:
+        Variables:
+          FOG_MODE_TABLE_NAME: !Ref TripsTable
+          FOG_MODE_DYNAMODB_ENDPOINT: ""
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:TransactWriteItems
+              Resource: !GetAtt TripsTable.Arn
+      Events:
+        CreateTrip:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogModeHttpApi
+            Path: /trips
+            Method: POST
+
+        GetTrip:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogModeHttpApi
+            Path: /trips/{tripId}
+            Method: GET
+
+        AddTripUpdate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogModeHttpApi
+            Path: /trips/{tripId}/updates
+            Method: POST
+
+        GetTripRisk:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogModeHttpApi
+            Path: /trips/{tripId}/risk
+            Method: GET
+
+        GetTripHistory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FogModeHttpApi
+            Path: /trips/{tripId}/history
+            Method: GET
+    Metadata:
+      BuildMethod: python3.13
+
+  # ------------------------------------------------------------------
+  # DynamoDB Streams -> EventBridge publisher
+  # ------------------------------------------------------------------
+
+  StreamPublisherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../.aws-sam/fog-mode-package/
+      Handler: backend.functions.stream_publisher.lambda_handler
+      Environment:
+        Variables:
+          EVENT_BUS_NAME: !Ref FogModeEventBus
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: PublishFogModeEvents
+              Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !GetAtt FogModeEventBus.Arn
+
+            - Sid: ReadTripStream
+              Effect: Allow
+              Action:
+                - dynamodb:DescribeStream
+                - dynamodb:GetRecords
+                - dynamodb:GetShardIterator
+              Resource: !GetAtt TripsTable.StreamArn
+
+            - Sid: ListTableStreams
+              Effect: Allow
+              Action:
+                - dynamodb:ListStreams
+              Resource: "*"
+
+            - Sid: SendStreamFailuresToQueue
+              Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt StreamFailureQueue.Arn
+    Metadata:
+      BuildMethod: python3.13
+
+  StreamPublisherMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      Enabled: true
+      FunctionName: !GetAtt StreamPublisherFunction.Arn
+      EventSourceArn: !GetAtt TripsTable.StreamArn
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 1
+      MaximumRecordAgeInSeconds: 3600
+      MaximumRetryAttempts: 5
+      BisectBatchOnFunctionError: true
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT"]}'
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt StreamFailureQueue.Arn
+
+  # ------------------------------------------------------------------
+  # EventBridge -> risk evaluation -> SNS
+  # ------------------------------------------------------------------
+
+  RiskEvaluatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../.aws-sam/fog-mode-package/
+      Handler: backend.functions.risk_evaluator.lambda_handler
+      Environment:
+        Variables:
+          FOG_MODE_TABLE_NAME: !Ref TripsTable
+          FOG_MODE_DYNAMODB_ENDPOINT: ""
+          SNS_TOPIC_ARN: !Ref RiskAlertTopic
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: ReadTripAndNotificationState
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt TripsTable.Arn
+
+            - Sid: PublishRiskNotifications
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref RiskAlertTopic
+            - Sid: SendRiskEvaluationFailuresToQueue
+              Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt RiskEvaluationFailureQueue.Arn
+    Metadata:
+      BuildMethod: python3.13
+
+  TripUpdatedEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-trip-updated"
+      Description: Evaluate risk after a Fog Mode trip observation is stored.
+      EventBusName: !Ref FogModeEventBus
+      State: ENABLED
+      EventPattern:
+        source:
+          - fog-mode.trips
+        detail-type:
+          - FogMode.TripUpdated
+      Targets:
+        - Id: RiskEvaluatorTarget
+          Arn: !GetAtt RiskEvaluatorFunction.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+          DeadLetterConfig:
+            Arn: !GetAtt EventBridgeDeliveryDLQ.Arn
+
+  AllowEventBridgeInvokeRiskEvaluator:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt RiskEvaluatorFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TripUpdatedEventRule.Arn
+  RiskEvaluatorAsyncInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref RiskEvaluatorFunction
+      Qualifier: "$LATEST"
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt RiskEvaluationFailureQueue.Arn
+
+  EventBridgeDeliveryDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref EventBridgeDeliveryDLQ
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeFailedDeliveries
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt EventBridgeDeliveryDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt TripUpdatedEventRule.Arn
+
+  # ------------------------------------------------------------------
+  # Lambda log retention
+  # ------------------------------------------------------------------
+
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ApiFunction}"
+      RetentionInDays: 7
+
+  StreamPublisherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${StreamPublisherFunction}"
+      RetentionInDays: 7
+
+  RiskEvaluatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${RiskEvaluatorFunction}"
+      RetentionInDays: 7
+
+  # ------------------------------------------------------------------
+  # Private S3 frontend origin
+  # ------------------------------------------------------------------
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend-oac"
+        Description: Private S3 access for the Fog Mode frontend.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-static-cache"
+        Comment: Short cache for the Fog Mode single-page frontend.
+        MinTTL: 0
+        DefaultTTL: 60
+        MaxTTL: 3600
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          HeadersConfig:
+            HeaderBehavior: none
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+
+  ApiNoCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-api-no-cache"
+        Comment: Disable caching for Fog Mode API requests.
+        MinTTL: 0
+        DefaultTTL: 0
+        MaxTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: false
+          EnableAcceptEncodingGzip: false
+          HeadersConfig:
+            HeaderBehavior: none
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+
+  # ------------------------------------------------------------------
+  # CloudFront viewer-request functions
+  # ------------------------------------------------------------------
+
+  FrontendSpaRoutingFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${AWS::StackName}-spa"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route React application paths to index.html.
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+            var request = event.request;
+            var uri = request.uri;
+
+            if (
+                uri === "/" ||
+                uri.indexOf("/assets/") === 0 ||
+                uri.indexOf(".") !== -1
+            ) {
+                return request;
+            }
+
+            request.uri = "/index.html";
+            return request;
+        }
+
+  ApiPathRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${AWS::StackName}-api-rewrite"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Remove the public /api prefix before forwarding to HTTP API.
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+            var request = event.request;
+            var prefix = "/api";
+
+            if (request.uri.indexOf(prefix + "/") === 0) {
+                request.uri = request.uri.substring(prefix.length);
+            } else if (request.uri === prefix) {
+                request.uri = "/";
+            }
+
+            return request;
+        }
+
+  # ------------------------------------------------------------------
+  # CloudFront distribution: S3 frontend + API Gateway origin
+  # ------------------------------------------------------------------
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: Fog Mode frontend and same-origin API routing.
+        Enabled: true
+        HttpVersion: http2
+        IPV6Enabled: true
+        PriceClass: PriceClass_200
+        DefaultRootObject: index.html
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref FrontendOriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+
+          - Id: ApiGatewayOrigin
+            DomainName: !Sub "${FogModeHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: !Ref FrontendCachePolicy
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt FrontendSpaRoutingFunction.FunctionARN
+
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: ApiGatewayOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - POST
+              - PATCH
+              - DELETE
+            CachedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            Compress: true
+            CachePolicyId: !Ref ApiNoCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt ApiPathRewriteFunction.FunctionARN
+
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+          MinimumProtocolVersion: TLSv1.2_2021
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action:
+              - s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}"
+
+Outputs:
+  ApiGatewayUrl:
+    Description: Direct HTTP API endpoint.
+    Value: !Sub "https://${FogModeHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+
+  ApplicationUrl:
+    Description: HTTPS CloudFront application URL.
+    Value: !Sub "https://${FrontendDistribution.DomainName}"
+
+  FrontendBucketName:
+    Description: Private S3 bucket for the built React frontend.
+    Value: !Ref FrontendBucket
+
+  CloudFrontDistributionId:
+    Description: Distribution ID used for frontend invalidations.
+    Value: !Ref FrontendDistribution
+
+  TripsTableName:
+    Description: DynamoDB table used by Fog Mode.
+    Value: !Ref TripsTable
+
+  EventBusName:
+    Description: EventBridge bus receiving trip update events.
+    Value: !Ref FogModeEventBus
+
+  RiskAlertTopicArn:
+    Description: SNS topic for risk transition alerts.
+    Value: !Ref RiskAlertTopic
+
+  StreamFailureQueueUrl:
+    Description: Queue for exhausted DynamoDB Streams processing.
+    Value: !Ref StreamFailureQueue
+
+  EventBridgeDeliveryDLQUrl:
+    Description: Queue for exhausted EventBridge delivery attempts.
+    Value: !Ref EventBridgeDeliveryDLQ
+  RiskEvaluationFailureQueueUrl:
+    Description: Queue for exhausted risk-evaluator Lambda invocations.
+    Value: !Ref RiskEvaluationFailureQueue

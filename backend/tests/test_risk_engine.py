@@ -139,6 +139,12 @@ def test_negative_transfer_duration_is_rejected():
             transfer_minutes=-5,
         )
 
+def test_oversized_transfer_duration_is_rejected():
+    with pytest.raises(ValueError, match="transfer_minutes"):
+        make_assessment(
+            datetime(2026, 12, 17, 18, 10, tzinfo=UTC),
+            transfer_minutes=10**400,
+        )
 
 def test_invalid_source_is_rejected():
     with pytest.raises(ValueError, match="source_type"):
@@ -224,6 +230,7 @@ def test_exact_risk_classification_boundaries(
         float("inf"),
         float("-inf"),
         True,
+        10**400,
     ],
 )
 def test_invalid_uncertainty_is_rejected(invalid_value):
